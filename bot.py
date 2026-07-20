@@ -1,6 +1,8 @@
 import os
+import time
 import logging
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from dotenv import load_dotenv
 from telegram import Update
@@ -144,8 +146,19 @@ def run_health_check_server():
     HTTPServer(("0.0.0.0", port), HealthCheckHandler).serve_forever()
 
 
+def self_ping():
+    url = os.getenv("SELF_URL", "https://pticievod-bot.onrender.com")
+    while True:
+        time.sleep(600)
+        try:
+            urllib.request.urlopen(url, timeout=10)
+        except Exception as e:
+            logger.warning(f"Self-ping не удался: {e}")
+
+
 def main():
     threading.Thread(target=run_health_check_server, daemon=True).start()
+    threading.Thread(target=self_ping, daemon=True).start()
 
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
