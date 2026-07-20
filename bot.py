@@ -21,10 +21,13 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-client = anthropic.Anthropic(
+client = anthropic.AsyncAnthropic(
     api_key=ANTHROPIC_API_KEY,
     base_url=ANTHROPIC_BASE_URL,
 )
+
+TELEGRAM_MAX_LEN = 4096
+EDIT_INTERVAL = 1.0  # сек между редактированиями сообщения (лимиты Telegram)
 
 SYSTEM_PROMPT = """Ты — опытный консультант-птицевод с многолетним практическим опытом. 
 Ты досконально знаешь всё о домашней птице: курах, утках, гусях, индюках, перепёлках, 
@@ -99,36 +102,60 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         action="typing"
     )
 
-    await update.message.reply_text(
-        "⏳ Думаю над ответом, это может занять пару минут. "
-        "Как только ответ будет готов, пришлю его — тебе придёт уведомление."
-    )
+    placeholder = await update.message.reply_text("✍️")
 
     try:
-        response = client.messages.create(
+        accumulated = ""
+        last_edit = 0.0
+
+        async with client.messages.stream(
             model="claude-haiku-4-5-20251001",
             max_tokens=1024,
             system=SYSTEM_PROMPT,
             messages=user_histories[user_id],
             thinking={"type": "disabled"}
-        )
+        ) as stream:
+            async for chunk in stream.text_stream:
+                accumulated += chunk
+                now = time.monotonic()
+                if now - last_edit >= EDIT_INTERVAL and accumulated.strip():
+                    try:
+                        await context.bot.edit_message_text(
+                            chat_id=update.effective_chat.id,
+                            message_id=placeholder.message_id,
+                            text=accumulated[:TELEGRAM_MAX_LEN]
+                        )
+                    except Exception:
+                        pass
+                    last_edit = now
 
-        assistant_text = next(
-            block.text for block in response.content if block.type == "text"
+        assistant_text = accumulated.strip() or "…"
+
+        # финальные чанки (>4096 символов) шлём отдельными сообщениями
+        first_chunk = assistant_text[:TELEGRAM_MAX_LEN]
+        await context.bot.edit_message_text(
+            chat_id=update.effective_chat.id,
+            message_id=placeholder.message_id,
+            text=first_chunk
         )
+        for i in range(TELEGRAM_MAX_LEN, len(assistant_text), TELEGRAM_MAX_LEN):
+            await update.message.reply_text(assistant_text[i:i + TELEGRAM_MAX_LEN])
 
         user_histories[user_id].append({
             "role": "assistant",
             "content": assistant_text
         })
 
-        await update.message.reply_text(assistant_text)
-
     except Exception as e:
         logger.error(f"Ошибка API: {e}")
-        await update.message.reply_text(
-            "⚠️ Произошла ошибка. Попробуй ещё раз через несколько секунд."
-        )
+        try:
+            await context.bot.edit_message_text(
+                chat_id=update.effective_chat.id,
+                message_id=placeholder.message_id,
+                text="⚠️ Произошла ошибка. Попробуй ещё раз через несколько секунд."
+            )
+        except Exception:
+            pass
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
